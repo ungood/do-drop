@@ -1,11 +1,13 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_TASK_SECONDS,
   EXPIRY_MS,
   MAX_MESSAGES_PER_KEY,
   MAX_PAYLOAD_BYTES,
-  MAX_WAIT_SECONDS,
+  MAX_TASK_SECONDS,
   SIGN_IN_MAX_FAILURES,
+  TASK_KEEP_MS,
 } from "../src/limits";
 import { BASE, REDIRECT, signIn, startSignIn, submit } from "./oauth";
 
@@ -317,11 +319,11 @@ describe("wait", () => {
     });
   });
 
-  it("rejects the old timeoutMinutes argument and caps timeoutSeconds", async () => {
+  it("rejects the old timeoutMinutes argument and advertises the longest wait", async () => {
     expect((await call("wait", { key: "old", timeoutMinutes: 1 })).isError).toBe(true);
     const list = await rpc("tools/list");
     const wait = list.result.tools.find((t: { name: string }) => t.name === "wait");
-    expect(wait.inputSchema.properties.timeoutSeconds.maximum).toBe(MAX_WAIT_SECONDS);
+    expect(wait.inputSchema.properties.timeoutSeconds.maximum).toBe(MAX_TASK_SECONDS);
   });
 
   it("logs cancellations from clients that give up", async () => {
@@ -344,6 +346,176 @@ describe("wait", () => {
     await sc("delete", { key: "gone" });
     const final = (await pending).find((m) => m.id === id);
     expect(final?.result.structuredContent).toEqual({ status: "deleted", key: "gone" });
+  });
+});
+
+/** A 2026-07-28 request: its version and capabilities travel with it, and headers mirror the body. */
+function modern(
+  method: string,
+  params: Record<string, unknown> = {},
+  { tasks = true, version = "2026-07-28", headers = {} as Record<string, string> } = {},
+) {
+  const name = params.name ?? params.taskId;
+  return SELF.fetch(MCP, {
+    method: "POST",
+    headers: {
+      ...H,
+      Authorization: `Bearer ${token}`,
+      "MCP-Protocol-Version": version,
+      "Mcp-Method": method,
+      ...(name ? { "Mcp-Name": String(name) } : {}),
+      ...headers,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: nextId++,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": version,
+          "io.modelcontextprotocol/clientInfo": { name: "t", version: "1" },
+          "io.modelcontextprotocol/clientCapabilities": tasks
+            ? { extensions: { "io.modelcontextprotocol/tasks": {} } }
+            : {},
+        },
+      },
+    }),
+  });
+}
+const modernResult = async (...args: Parameters<typeof modern>) =>
+  ((await (await modern(...args)).json()) as Rpc).result;
+const waitTask = (args: Record<string, unknown>) => modernResult("tools/call", { name: "wait", arguments: args });
+const getTask = (taskId: string) => modernResult("tasks/get", { taskId });
+/** Move a task's creation into the past, as if that much time had gone by. */
+const ageTask = (taskId: string, ms: number) =>
+  runInDurableObject(env.DROP.get(env.DROP.idFromName("main")), async (_drop, state) => {
+    state.storage.sql.exec("UPDATE tasks SET created_at = created_at - ? WHERE id = ?", ms, taskId);
+  });
+
+describe("MCP 2026-07-28", () => {
+  it("answers server/discover with the tasks extension", async () => {
+    const r = await modernResult("server/discover");
+    expect(r).toMatchObject({
+      resultType: "complete",
+      supportedVersions: ["2026-07-28"],
+      capabilities: { tools: {}, extensions: { "io.modelcontextprotocol/tasks": {} } },
+      cacheScope: "private",
+    });
+    expect(r.ttlMs).toBeGreaterThan(0);
+    expect(r._meta["io.modelcontextprotocol/serverInfo"].name).toBe("do-drop");
+  });
+
+  it("lists and calls tools without a handshake", async () => {
+    const list = await modernResult("tools/list");
+    expect(list.tools).toHaveLength(4);
+    expect(list).toMatchObject({ resultType: "complete", cacheScope: "private" });
+    const posted = await modernResult("tools/call", { name: "post", arguments: { key: "m", payload: 1 } });
+    expect(posted).toMatchObject({ resultType: "complete", structuredContent: { status: "posted" } });
+  });
+
+  it("refuses versions, headers and metadata that don't fit", async () => {
+    const error = async (res: Response) => [res.status, ((await res.json()) as Rpc).error.code];
+    const old = await modern("tools/list", {}, { version: "2027-01-01" });
+    expect(old.status).toBe(400);
+    expect(((await old.json()) as Rpc).error).toMatchObject({ code: -32022, data: { supported: ["2026-07-28"] } });
+    expect(await error(await modern("tools/list", {}, { headers: { "Mcp-Method": "ping" } }))).toEqual([400, -32020]);
+    const get = { name: "get", arguments: { key: "m" } };
+    expect(await error(await modern("tools/call", get, { headers: { "Mcp-Name": "post" } }))).toEqual([400, -32020]);
+    expect((await modern("tools/call", get, { headers: { "Mcp-Name": "=?base64?Z2V0?=" } })).status).toBe(200);
+    expect(await error(await send({ jsonrpc: "2.0", id: 1, method: "server/discover" }))).toEqual([400, -32602]);
+    expect(await error(await modern("nope"))).toEqual([404, -32601]);
+  });
+
+  it("holds the call open for a client without tasks", async () => {
+    const wait = { name: "wait", arguments: { key: "m-held", timeoutSeconds: 1 } };
+    const res = await modern("tools/call", wait, { tasks: false });
+    expect(res.headers.get("content-type")).toMatch(/^text\/event-stream/);
+    const final = (await readSse(res)).at(-1);
+    expect(final?.result).toMatchObject({ resultType: "complete", structuredContent: { status: "timeout" } });
+  });
+});
+
+describe("wait as a task", () => {
+  it("hands back a task at once, and completes it when something is posted", async () => {
+    const task = await waitTask({ key: "t-post" });
+    expect(task).toMatchObject({ resultType: "task", status: "working" });
+    expect(task.ttlMs).toBe(DEFAULT_TASK_SECONDS * 1000 + TASK_KEEP_MS);
+    expect(task.content).toBeUndefined();
+    expect(await getTask(task.taskId)).toMatchObject({ resultType: "complete", status: "working" });
+
+    // The post counts the task as woken, so a page can say that someone was waiting.
+    const posted: any = await (await drop("t-post", '{"answer":42}')).json();
+    expect(posted.woke).toBe(1);
+    await drop("t-post", '"later"');
+    const done = await getTask(task.taskId);
+    expect(done).toMatchObject({ resultType: "complete", status: "completed", taskId: task.taskId });
+    const message = { status: "message", seq: posted.seq, payload: { answer: 42 } };
+    // The result inside a task is a whole tool result, so strict clients want its type too.
+    expect(done.result.resultType).toBe("complete");
+    expect(done.result.structuredContent).toMatchObject(message);
+    expect(JSON.parse(done.result.content[0].text)).toMatchObject(message);
+  });
+
+  it("returns a plain result when a message is already there", async () => {
+    await sc("post", { key: "t-ready", payload: "a" });
+    expect(await waitTask({ key: "t-ready" })).toMatchObject({
+      resultType: "complete",
+      structuredContent: { status: "message", payload: "a" },
+    });
+  });
+
+  it("ignores messages at or before afterSeq", async () => {
+    const old = await sc("post", { key: "t-after", payload: "old" });
+    const task = await waitTask({ key: "t-after", afterSeq: old.seq });
+    expect((await getTask(task.taskId)).status).toBe("working");
+    await sc("post", { key: "t-after", payload: "new" });
+    expect((await getTask(task.taskId)).result.structuredContent.payload).toBe("new");
+  });
+
+  it("times out, keeps the result for a while, then forgets the task", async () => {
+    const task = await waitTask({ key: "t-late", timeoutSeconds: 60 });
+    await ageTask(task.taskId, 61_000);
+    const done = await getTask(task.taskId);
+    expect(done).toMatchObject({ status: "completed", result: { structuredContent: { status: "timeout" } } });
+    // A finished task doesn't change, even when a message arrives.
+    expect((await sc("post", { key: "t-late", payload: 1 })).woke).toBe(0);
+    expect((await getTask(task.taskId)).result).toEqual(done.result);
+
+    await ageTask(task.taskId, TASK_KEEP_MS);
+    const gone: any = await (await modern("tasks/get", { taskId: task.taskId })).json();
+    expect(gone.error.code).toBe(-32602);
+    const stub = env.DROP.get(env.DROP.idFromName("main"));
+    await runDurableObjectAlarm(stub);
+    await runInDurableObject(stub, async (_drop, state) => {
+      expect(state.storage.sql.exec("SELECT 1 FROM tasks WHERE id = ?", task.taskId).toArray()).toHaveLength(0);
+    });
+  });
+
+  it("completes when the key is deleted, and keeps an answer that came first", async () => {
+    const waiting = await waitTask({ key: "t-gone" });
+    await sc("delete", { key: "t-gone" });
+    expect((await getTask(waiting.taskId)).result.structuredContent).toEqual({ status: "deleted", key: "t-gone" });
+
+    const answered = await waitTask({ key: "t-kept" });
+    await sc("post", { key: "t-kept", payload: "answer" });
+    await sc("delete", { key: "t-kept" });
+    expect((await getTask(answered.taskId)).result.structuredContent.payload).toBe("answer");
+  });
+
+  it("cancels, and a later post doesn't wake it", async () => {
+    const task = await waitTask({ key: "t-cancel" });
+    expect((await modernResult("tasks/cancel", { taskId: task.taskId })).resultType).toBe("complete");
+    expect((await getTask(task.taskId)).status).toBe("cancelled");
+    expect((await sc("post", { key: "t-cancel", payload: 1 })).woke).toBe(0);
+  });
+
+  it("keeps older clients on held-open waits", async () => {
+    const { id, res } = waitCall({ key: "t-old", timeoutSeconds: 1 });
+    const final = (await res.then(readSse)).find((m) => m.id === id);
+    expect(final?.result.structuredContent.status).toBe("timeout");
+    expect(final?.result.resultType).toBeUndefined();
+    expect((await rpc("tasks/get", { taskId: "x" })).error.code).toBe(-32601);
   });
 });
 

@@ -24,6 +24,10 @@ class_name = "Drop"
 tag = "v1"
 new_sqlite_classes = ["Drop"]
 
+# v2 adds the tasks table, which the Drop constructor creates. The class is unchanged.
+[[migrations]]
+tag = "v2"
+
 # OAuth clients, grants and tokens. With no id, wrangler deploy creates the
 # namespace on first deploy and reuses it after.
 [[kv_namespaces]]
