@@ -1,6 +1,6 @@
 # AGENTS.md
 
-DO Drop is a remote MCP server on one Cloudflare Worker and one SQLite-backed Durable Object. A signed-in session calls `wait(key)` and blocks; anyone who knows the key posts to it with `POST /drop` and the key as a bearer token, and the wait returns the payload. The MCP endpoint is behind OAuth with an owner password. Human docs are in [README.md](README.md); settled design decisions are in [docs/design.md](docs/design.md). Read the decisions before changing behavior.
+DO Drop is a remote MCP server on one Cloudflare Worker and one SQLite-backed Durable Object. A signed-in session calls `wait(key)`, which gives it an MCP task, or blocks if its client has no tasks; anyone who knows the key posts to it with `POST /drop` and the key as a bearer token, and the wait returns the payload. The MCP endpoint is behind OAuth with an owner password. Human docs are in [README.md](README.md); settled design decisions are in [docs/design.md](docs/design.md). Read the decisions before changing behavior.
 
 ## Commands
 

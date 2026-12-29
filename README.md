@@ -22,16 +22,23 @@ It runs as one Cloudflare Worker and one SQLite-backed Durable Object ("DO" Drop
 
 Each key holds an append-only list of messages. Every message gets a sequence number (`seq`) that is higher than any before it.
 
-| Tool                                       | What it does                                                                                                                                                                                                                                                                                                       |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `wait(key, afterSeq=0, timeoutSeconds=50)` | Blocks until `key` has a message with a `seq` greater than `afterSeq`, then returns the oldest one with its `seq` and how many more are `pending`. Returns at once if one is already there, `{"status":"timeout"}` if time runs out (max 600 seconds), and `{"status":"deleted"}` if the key is deleted meanwhile. |
-| `post(key, payload)`                       | Appends any JSON value (up to 200 KB), wakes every call waiting on the key, and returns `{seq, woke}`.                                                                                                                                                                                                             |
-| `get(key, afterSeq?)`                      | Doesn't wait. Without `afterSeq`, returns the latest message; with it, the messages after it, oldest first, up to 50.                                                                                                                                                                                              |
-| `delete(key)`                              | Deletes the key and its messages, and closes it to public posts.                                                                                                                                                                                                                                                   |
+| Tool                                     | What it does                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wait(key, afterSeq=0, timeoutSeconds?)` | Waits until `key` has a message with a `seq` greater than `afterSeq`, then returns the oldest one with its `seq` and how many more are `pending`. Returns at once if one is already there, `{"status":"timeout"}` if time runs out, and `{"status":"deleted"}` if the key is deleted meanwhile. See [How waits work](#how-waits-work). |
+| `post(key, payload)`                     | Appends any JSON value (up to 200 KB), wakes every wait on the key, and returns `{seq, woke}`.                                                                                                                                                                                                                                         |
+| `get(key, afterSeq?)`                    | Doesn't wait. Without `afterSeq`, returns the latest message; with it, the messages after it, oldest first, up to 50.                                                                                                                                                                                                                  |
+| `delete(key)`                            | Deletes the key and its messages, and closes it to public posts.                                                                                                                                                                                                                                                                       |
 
 Any of these opens the key. For a one-shot answer, call `wait(key)`. For a conversation, pass the last `seq` you saw as `afterSeq`, so nothing posted between calls is missed.
 
-Waits are short on purpose. Some clients give up on a tool call after 60 seconds (Claude Code does), and DO Drop can't tell when a client has given up, so a long wait could keep it running for nothing. When `wait` returns `timeout`, either call it again with the same `afterSeq`, or check back later: whatever was posted meanwhile is stored, and `wait` or `get` returns it at once.
+### How waits work
+
+A wait takes one of two forms, and the client decides which:
+
+- **As a background task:** a client that supports [MCP tasks](https://modelcontextprotocol.io/extensions/tasks/overview) on protocol version 2026-07-28 gets a task back at once. The session can carry on or end its turn, and the client checks on the task until the message is there. The default limit is a day and the maximum is seven days, the longest Claude's cloud sessions track a task. A finished task keeps its result for at least another day, even if the key is deleted.
+- **As a call that stays open:** any other client gets a call that blocks, for 50 seconds by default and 600 at most. These waits are short on purpose. Some clients give up on a tool call after 60 seconds, and DO Drop can't tell when a client has given up, so a long wait could keep it running for nothing.
+
+When `wait` returns `timeout`, either call it again with the same `afterSeq`, or check back later: whatever was posted meanwhile is stored, and `wait` or `get` returns it at once.
 
 A message looks like `{"seq": 7, "payload": {...}, "postedAt": "2026-11-22T17:00:00.000Z"}`. A key keeps its newest 100 messages and is deleted after 14 days without a wait, get or post. Keys are 1 to 200 letters, digits or `. _ ~ : @ + -`.
 
@@ -108,7 +115,7 @@ After 10 wrong passwords in 15 minutes, sign-in stops accepting attempts until t
 
 ## Debugging
 
-`https://do-drop.<you>.workers.dev/debug` asks for a password in the browser: enter the owner password (any user name). It shows the calls waiting right now, the 100 most recently used keys, and the last 100 events: initializes (with the client's name), posts (and how many waits they woke), waits starting (and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes, expiry sweeps and failed sign-ins.
+`https://do-drop.<you>.workers.dev/debug` asks for a password in the browser: enter the owner password (any user name). It shows the calls held open right now, the 100 newest tasks, the 100 most recently used keys, and the last 100 events: initializes and discovers (with the client's name), posts (and how many waits they woke), waits starting (with the task's ID if it's a task, and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes, expiry sweeps and failed sign-ins.
 
 [research/long-waits.md](research/long-waits.md) lists what to check there after the first deploy.
 
@@ -124,7 +131,7 @@ The tests run the whole flow in workerd, including OAuth sign-in. The design dec
 
 ## Cost
 
-The Workers free plan includes 100,000 requests a day, 13,000 GB-s of Durable Object run time a day, and enough KV for the OAuth tokens. While at least one wait is open the object is awake and billed as 128 MB, so the free run time covers about 29 hours of waiting a day, shared by all waits running at once. If you go over, calls fail until the daily reset; there's no bill unless you move to the $5/month paid plan.
+The Workers free plan includes 100,000 requests a day, 13,000 GB-s of Durable Object run time a day, and enough KV for the OAuth tokens. While a call is held open the object is awake and billed as 128 MB, so the free run time covers about 29 hours of held-open waiting a day, shared by all waits running at once. A wait as a task holds nothing open: it costs one request per check, at most 8,640 a day at one check every 10 seconds. If you go over, calls fail until the daily reset; there's no bill unless you move to the $5/month paid plan.
 
 ## License
 
