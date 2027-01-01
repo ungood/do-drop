@@ -10,7 +10,7 @@ const b64url = (bytes: ArrayBuffer | Uint8Array) =>
     .replace(/=+$/, "");
 
 /** Register a client and open the authorize page, the way claude.ai does. */
-export async function startSignIn() {
+export async function startSignIn(open: (path: string) => Promise<Response> = (path) => SELF.fetch(BASE + path)) {
   const reg = await SELF.fetch(`${BASE}/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -34,7 +34,7 @@ export async function startSignIn() {
     code_challenge_method: "S256",
     resource: `${BASE}/mcp`,
   });
-  const page = await SELF.fetch(`${BASE}/authorize?${query}`);
+  const page = await open(`/authorize?${query}`);
   const html = await page.text();
   const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1] ?? "";
   const cookie = page.headers
@@ -44,18 +44,21 @@ export async function startSignIn() {
   return { clientId, verifier, query, page, html, handle, cookie };
 }
 
-/** Submit the authorize form. */
-export function submit(
-  s: Awaited<ReturnType<typeof startSignIn>>,
-  password: string,
-  decision: "approve" | "deny" = "approve",
-) {
-  return SELF.fetch(`${BASE}/authorize?${s.query}`, {
+type SignIn = Awaited<ReturnType<typeof startSignIn>>;
+
+/** The request that submits the authorize form. */
+export function submission(s: SignIn, password: string, decision: "approve" | "deny" = "approve") {
+  return {
     method: "POST",
     headers: { Cookie: s.cookie, "Content-Type": "application/x-www-form-urlencoded", Origin: BASE },
     body: new URLSearchParams({ handle: s.handle, password, decision }),
     redirect: "manual",
-  });
+  } satisfies RequestInit;
+}
+
+/** Submit the authorize form. */
+export function submit(s: SignIn, password: string, decision: "approve" | "deny" = "approve") {
+  return SELF.fetch(`${BASE}/authorize?${s.query}`, submission(s, password, decision));
 }
 
 /** The whole flow: returns an access token for /mcp. */

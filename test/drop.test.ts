@@ -1,5 +1,6 @@
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import worker from "../src/index";
 import {
   DEFAULT_TASK_SECONDS,
   EXPIRY_MS,
@@ -9,7 +10,7 @@ import {
   SIGN_IN_MAX_FAILURES,
   TASK_KEEP_MS,
 } from "../src/limits";
-import { BASE, REDIRECT, signIn, startSignIn, submit } from "./oauth";
+import { BASE, REDIRECT, signIn, startSignIn, submission, submit } from "./oauth";
 
 const MCP = `${BASE}/mcp`;
 const DROP = `${BASE}/drop`;
@@ -134,6 +135,43 @@ describe("sign-in", () => {
     ).json();
     expect(d.keys.some((k: { key: string }) => k.key === "dbg")).toBe(true);
     expect(d.log.some((e: { ev: string }) => e.ev === "post")).toBe(true);
+  });
+});
+
+describe("sign-in through Cloudflare Access", () => {
+  /** Reach the Worker the way a request does once Access has signed the person in. */
+  function viaAccess(path: string, init: RequestInit = {}) {
+    const ctx = Object.assign(createExecutionContext(), {
+      access: { aud: "app", getIdentity: async () => ({ email: "owner@example.com" }) },
+    });
+    return worker.fetch(new Request(`${BASE}${path}`, { redirect: "manual", ...init }), env, ctx);
+  }
+
+  it("asks only for approval, not for the password", async () => {
+    const s = await startSignIn((path) => viaAccess(path));
+    expect(s.html).toContain("Allow");
+    expect(s.html).not.toContain('type="password"');
+    const r = await viaAccess(`/authorize?${s.query}`, submission(s, ""));
+    expect(r.status).toBe(302);
+    expect(r.headers.get("Location")).toMatch(new RegExp(`^${REDIRECT}\\?.*code=`));
+  });
+
+  it("opens /debug without the password", async () => {
+    expect((await viaAccess("/debug")).status).toBe(200);
+  });
+
+  it("isn't fooled by the headers Access adds", async () => {
+    const headers = { "Cf-Access-Jwt-Assertion": "x", "Cf-Access-Authenticated-User-Email": "owner@example.com" };
+    expect((await SELF.fetch(`${BASE}/debug`, { headers })).status).toBe(401);
+  });
+
+  it("doesn't stand in for an access token on /mcp", async () => {
+    const r = await viaAccess("/mcp", {
+      method: "POST",
+      headers: H,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(r.status).toBe(401);
   });
 });
 

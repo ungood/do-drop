@@ -1,7 +1,8 @@
 /**
  * Owner sign-in: the OAuth authorize page (for MCP clients such as claude.ai)
- * and HTTP Basic auth (for /debug in a browser). Both check OWNER_PASSWORD,
- * and both stop accepting attempts after too many recent failures.
+ * and /debug in a browser. Both accept anyone Cloudflare Access signed in.
+ * Otherwise both check OWNER_PASSWORD, and stop accepting attempts after too
+ * many recent failures.
  */
 import {
   AuthorizationError,
@@ -38,8 +39,15 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(x, y);
 }
 
-/** HTTP Basic auth with the owner password (any user name). Returns a 401 or 429 Response, or null if signed in. */
-export async function requireBasicAuth(req: Request, env: AuthEnv): Promise<Response | null> {
+/**
+ * Whether Cloudflare Access signed this person in before the request got here.
+ * workerd sets ctx.access, so a client can't fake it the way it could a header.
+ */
+const signedInByAccess = (ctx: ExecutionContext) => ctx.access !== undefined;
+
+/** Access, or HTTP Basic auth with the owner password (any user name). Returns a 401 or 429 Response, or null if signed in. */
+export async function requireOwner(req: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response | null> {
+  if (signedInByAccess(ctx)) return null;
   const header = req.headers.get("Authorization") ?? "";
   const challenge = new Response("Sign in with the owner password.", {
     status: 401,
@@ -59,8 +67,8 @@ export async function requireBasicAuth(req: Request, env: AuthEnv): Promise<Resp
   return challenge;
 }
 
-/** GET shows the sign-in and consent page; POST checks the password and completes the authorization. */
-export async function authorize(req: Request, env: AuthEnv): Promise<Response> {
+/** GET shows the sign-in and consent page; POST checks the sign-in and completes the authorization. */
+export async function authorize(req: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
   const oauth = env.OAUTH_PROVIDER;
   try {
     if (req.method === "GET") {
@@ -68,7 +76,7 @@ export async function authorize(req: Request, env: AuthEnv): Promise<Response> {
       const details = await oauth.describeConsent(request);
       const consent = await oauth.beginConsent(request);
       consent.headers.set("Content-Type", "text/html; charset=utf-8");
-      return new Response(page(details, consent.handle), { headers: consent.headers });
+      return new Response(page(details, consent.handle, !signedInByAccess(ctx)), { headers: consent.headers });
     }
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
@@ -78,7 +86,7 @@ export async function authorize(req: Request, env: AuthEnv): Promise<Response> {
       const denied = await oauth.denyConsent(req, handle);
       return new Response(null, { status: 302, headers: denied.headers });
     }
-    const result = await checkPassword(env, String(form.get("password") ?? ""));
+    const result = signedInByAccess(ctx) ? "ok" : await checkPassword(env, String(form.get("password") ?? ""));
     if (result !== "ok") {
       // The handle stays unused, so the browser's back button gets another try.
       const message = result === "locked" ? LOCKED : "Wrong password. Go back and try again.";
@@ -108,13 +116,16 @@ function text(message: string, status: number): Response {
 
 const escape = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
-function page(details: ConsentDescription, handle: string): string {
+function page(details: ConsentDescription, handle: string, askPassword: boolean): string {
   const name = escape(details.clientName);
   const origin = details.clientDomain
     ? `Published by <strong>${escape(details.clientDomain)}</strong>.`
     : "This app registered itself, so its name isn't verified.";
   const loopback = details.redirectIsLoopback
     ? "<p><strong>This sends access to an app on your computer.</strong> Continue only if you just started signing in from it.</p>"
+    : "";
+  const password = askPassword
+    ? '<p><label>Owner password<br><input type="password" name="password" autocomplete="current-password" autofocus></label></p>'
     : "";
   return `<!doctype html>
 <html lang="en">
@@ -132,7 +143,7 @@ function page(details: ConsentDescription, handle: string): string {
 ${loopback}
 <form method="post">
   <input type="hidden" name="handle" value="${escape(handle)}">
-  <p><label>Owner password<br><input type="password" name="password" autocomplete="current-password" autofocus></label></p>
+  ${password}
   <p><button name="decision" value="approve">Allow</button><button name="decision" value="deny" formnovalidate>Deny</button></p>
 </form>
 </html>`;

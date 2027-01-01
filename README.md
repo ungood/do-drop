@@ -14,7 +14,7 @@ It runs as one Cloudflare Worker and one SQLite-backed Durable Object ("DO" Drop
 
 ## How access works
 
-- **The MCP server needs sign-in.** Your MCP client connects with OAuth, and you approve it once with the owner password. Only signed-in clients can wait, read, post or delete.
+- **The MCP server needs sign-in.** Your MCP client connects with OAuth, and you approve it once, with the owner password or [Cloudflare Access](#sign-in-with-cloudflare-access). Only signed-in clients can wait, read, post or delete.
 - **A key is the shared secret.** The session chooses a key (make it long and random), and using it opens the drop. Then the session gives the key to whatever will answer. That side posts with the key as a bearer token, needs no account, and can only post to that one key.
 - **Unopened keys don't exist.** Posting to a key no signed-in session has used gets `404`, so nobody can make up keys or fill up storage.
 
@@ -84,6 +84,18 @@ You need a Cloudflare account (the free plan is enough) and [mise](https://mise.
 
 To change the password, run `secret put` again; it applies without a redeploy. Clients that already signed in keep their tokens until they expire.
 
+## Sign in with Cloudflare Access
+
+Instead of the owner password, [Cloudflare Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) can sign you in, with any identity provider it supports. Create a self-hosted Access application with two public hostnames and a policy that allows only you:
+
+- `do-drop.<you>.workers.dev/authorize`
+- `do-drop.<you>.workers.dev/debug`
+
+DO Drop sees that Access signed you in and stops asking for the password, so nothing needs to be set in the Worker and `OWNER_PASSWORD` becomes optional. Two things to know:
+
+- **Everyone the policy allows is the owner:** they can approve clients and read `/debug`.
+- **Protect only those two paths:** MCP clients need `/mcp`, `/token`, `/register` and `/.well-known`, and pages, phones and webhooks need `/drop`. None of them can go through an Access sign-in page.
+
 ## Continuous deployment
 
 Every merge to `main` deploys. The Push to Main workflow runs CI, then a `deploy` job in the `production` environment runs `mise run deploy`. `OWNER_PASSWORD` stays in Cloudflare; a deploy doesn't change it.
@@ -115,7 +127,7 @@ After 10 wrong passwords in 15 minutes, sign-in stops accepting attempts until t
 
 ## Debugging
 
-`https://do-drop.<you>.workers.dev/debug` asks for a password in the browser: enter the owner password (any user name). It shows the calls held open right now, the 100 newest tasks, the 100 most recently used keys, and the last 100 events: initializes and discovers (with the client's name), posts (and how many waits they woke), waits starting (with the task's ID if it's a task, and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes, expiry sweeps and failed sign-ins.
+`https://do-drop.<you>.workers.dev/debug` asks for a password in the browser: enter the owner password (any user name). With Cloudflare Access, sign in there instead. It shows the calls held open right now, the 100 newest tasks, the 100 most recently used keys, and the last 100 events: initializes and discovers (with the client's name), posts (and how many waits they woke), waits starting (with the task's ID if it's a task, and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes, expiry sweeps and failed sign-ins.
 
 [research/long-waits.md](research/long-waits.md) lists what to check there after the first deploy.
 

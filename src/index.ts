@@ -12,15 +12,15 @@
  * polls it with tasks/get.
  *
  * Routes:
- *   /mcp         MCP endpoint, behind OAuth (owner password sign-in)
+ *   /mcp         MCP endpoint, behind OAuth (owner sign-in)
  *   /authorize   the sign-in page; /token, /register and the .well-known
  *                metadata are served by the OAuth library
  *   POST /drop   public post to an existing key: Authorization: Bearer <key>
- *   /debug       open waits, keys and recent events, behind HTTP Basic auth
+ *   /debug       open waits, keys and recent events, behind the owner sign-in
  */
 import { DurableObject } from "cloudflare:workers";
 import { OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
-import { authorize, requireBasicAuth } from "./auth";
+import { authorize, requireOwner } from "./auth";
 import {
   DEFAULT_TASK_SECONDS,
   DEFAULT_WAIT_SECONDS,
@@ -87,7 +87,7 @@ function providerFor(origin: string): OAuthProvider<Env> {
     provider = new OAuthProvider<Env>({
       apiRoute: "/mcp",
       apiHandler: { fetch: (req: Request, env: Env) => stubFor(env).fetch(req) },
-      defaultHandler: { fetch: (req: Request, env: Env) => publicRoutes(req, env) },
+      defaultHandler: { fetch: (req: Request, env: Env, ctx: ExecutionContext) => publicRoutes(req, env, ctx) },
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
@@ -99,15 +99,15 @@ function providerFor(origin: string): OAuthProvider<Env> {
   return provider;
 }
 
-async function publicRoutes(req: Request, env: Env): Promise<Response> {
+async function publicRoutes(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const path = new URL(req.url).pathname;
-  if (path === "/authorize") return authorize(req, env);
+  if (path === "/authorize") return authorize(req, env, ctx);
   if (path === "/drop") {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
     return stubFor(env).fetch(req);
   }
-  if (path === "/debug") return (await requireBasicAuth(req, env)) ?? stubFor(env).fetch(req);
+  if (path === "/debug") return (await requireOwner(req, env, ctx)) ?? stubFor(env).fetch(req);
   if (path === "/") return new Response("DO Drop: a dead drop for AI sessions.\n");
   return new Response("Not found", { status: 404 });
 }
