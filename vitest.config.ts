@@ -6,7 +6,7 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.toml" },
       miniflare: {
-        bindings: { OWNER_PASSWORD: "testpassword", PING_SECONDS: "1" },
+        bindings: { PING_SECONDS: "1" },
       },
     }),
   ],

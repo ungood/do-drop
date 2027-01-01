@@ -28,9 +28,15 @@ new_sqlite_classes = ["Drop"]
 [[migrations]]
 tag = "v2"
 
+# v3 drops the sign_in_failures table, in the Drop constructor. The class is unchanged.
+[[migrations]]
+tag = "v3"
+
 # OAuth clients, grants and tokens. With no id, wrangler deploy creates the
 # namespace on first deploy and reuses it after.
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 
-# OWNER_PASSWORD is a secret: set it with `pnpm exec wrangler secret put OWNER_PASSWORD`.
+# `wrangler dev` acts as if Cloudflare Access had signed you in. It has no effect on a deploy.
+[access.dev]
+aud = "dev"

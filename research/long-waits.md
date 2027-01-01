@@ -1,6 +1,6 @@
 # Long waits
 
-What we've learned about holding a `wait` open, and what's still open. The `/debug` page (owner password) records the evidence: `initialize` events name the client, `wait_start` records whether it sent a progress token, `cancelled` records cancellation notices, and `wait_end` records the outcome (`message`, `timeout`, `deleted` or `client_gone`) and how long the call was open.
+What we've learned about holding a `wait` open, and what's still open. The `/debug` page (owner only) records the evidence: `initialize` events name the client, `wait_start` records whether it sent a progress token, `cancelled` records cancellation notices, and `wait_end` records the outcome (`message`, `timeout`, `deleted` or `client_gone`) and how long the call was open.
 
 ## Claude Code
 
