@@ -12,15 +12,15 @@
  * polls it with tasks/get.
  *
  * Routes:
- *   /mcp         MCP endpoint, behind OAuth (owner password sign-in)
- *   /authorize   the sign-in page; /token, /register and the .well-known
+ *   /mcp         MCP endpoint, behind OAuth (owner sign-in)
+ *   /authorize   the approval page; /token, /register and the .well-known
  *                metadata are served by the OAuth library
  *   POST /drop   public post to an existing key: Authorization: Bearer <key>
- *   /debug       open waits, keys and recent events, behind HTTP Basic auth
+ *   /debug       open waits, keys and recent events, behind the owner sign-in
  */
 import { DurableObject } from "cloudflare:workers";
 import { OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
-import { authorize, requireBasicAuth } from "./auth";
+import { authorize, requireOwner } from "./auth";
 import {
   DEFAULT_TASK_SECONDS,
   DEFAULT_WAIT_SECONDS,
@@ -29,8 +29,6 @@ import {
   MAX_PAYLOAD_BYTES,
   MAX_TASK_SECONDS,
   MAX_WAIT_SECONDS,
-  SIGN_IN_MAX_FAILURES,
-  SIGN_IN_WINDOW_MS,
   TASK_KEEP_MS,
   TASK_POLL_MS,
 } from "./limits";
@@ -39,7 +37,6 @@ export interface Env {
   DROP: DurableObjectNamespace<Drop>;
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
-  OWNER_PASSWORD?: string;
   PING_SECONDS?: string;
 }
 
@@ -87,7 +84,7 @@ function providerFor(origin: string): OAuthProvider<Env> {
     provider = new OAuthProvider<Env>({
       apiRoute: "/mcp",
       apiHandler: { fetch: (req: Request, env: Env) => stubFor(env).fetch(req) },
-      defaultHandler: { fetch: (req: Request, env: Env) => publicRoutes(req, env) },
+      defaultHandler: { fetch: (req: Request, env: Env, ctx: ExecutionContext) => publicRoutes(req, env, ctx) },
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
@@ -99,15 +96,15 @@ function providerFor(origin: string): OAuthProvider<Env> {
   return provider;
 }
 
-async function publicRoutes(req: Request, env: Env): Promise<Response> {
+async function publicRoutes(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const path = new URL(req.url).pathname;
-  if (path === "/authorize") return authorize(req, env);
+  if (path === "/authorize") return authorize(req, env, ctx);
   if (path === "/drop") {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
     return stubFor(env).fetch(req);
   }
-  if (path === "/debug") return (await requireBasicAuth(req, env)) ?? stubFor(env).fetch(req);
+  if (path === "/debug") return requireOwner(ctx) ?? stubFor(env).fetch(req);
   if (path === "/") return new Response("DO Drop: a dead drop for AI sessions.\n");
   return new Response("Not found", { status: 404 });
 }
@@ -120,8 +117,8 @@ export default {
 /**
  * The one place that maps a key to its Durable Object. Everything lives in
  * one object today, so one awake object is billed no matter how many waits
- * are open. To shard later, return idFromName(key) here (the MCP route and
- * the sign-in lockout would then need their own object).
+ * are open. To shard later, return idFromName(key) here (the MCP route would
+ * then need its own object).
  */
 function stubFor(env: Env, _key?: string): DurableObjectStub<Drop> {
   return env.DROP.get(env.DROP.idFromName("main"));
@@ -275,7 +272,8 @@ export class Drop extends DurableObject<Env> {
       status TEXT NOT NULL,
       result TEXT)`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS tasks_key_status ON tasks (key, status)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS sign_in_failures (ts INTEGER NOT NULL)`);
+    // Left over from the owner password, which Cloudflare Access replaced.
+    this.sql.exec("DROP TABLE IF EXISTS sign_in_failures");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS log (
       id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, event TEXT NOT NULL)`);
   }
@@ -285,20 +283,6 @@ export class Drop extends DurableObject<Env> {
     if (path === "/debug") return this.debug();
     if (path === "/drop") return this.publicPost(req);
     return this.mcp(req);
-  }
-
-  /* ----------------------------- sign-in ---------------------------- */
-
-  /** False once SIGN_IN_MAX_FAILURES wrong passwords arrive within SIGN_IN_WINDOW_MS. */
-  async signInAllowed(): Promise<boolean> {
-    const since = Date.now() - SIGN_IN_WINDOW_MS;
-    this.sql.exec("DELETE FROM sign_in_failures WHERE ts < ?", since);
-    return this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sign_in_failures").one().n < SIGN_IN_MAX_FAILURES;
-  }
-
-  async signInFailed(): Promise<void> {
-    this.sql.exec("INSERT INTO sign_in_failures (ts) VALUES (?)", Date.now());
-    this.log({ ev: "sign_in_failed" });
   }
 
   /* ---------------------------- storage ----------------------------- */

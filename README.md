@@ -14,7 +14,7 @@ It runs as one Cloudflare Worker and one SQLite-backed Durable Object ("DO" Drop
 
 ## How access works
 
-- **The MCP server needs sign-in.** Your MCP client connects with OAuth, and you approve it once with the owner password. Only signed-in clients can wait, read, post or delete.
+- **The MCP server needs sign-in.** Your MCP client connects with OAuth, and you approve it once, signed in through Cloudflare Access. Only signed-in clients can wait, read, post or delete.
 - **A key is the shared secret.** The session chooses a key (make it long and random), and using it opens the drop. Then the session gives the key to whatever will answer. That side posts with the key as a bearer token, needs no account, and can only post to that one key.
 - **Unopened keys don't exist.** Posting to a key no signed-in session has used gets `404`, so nobody can make up keys or fill up storage.
 
@@ -70,31 +70,31 @@ You need a Cloudflare account (the free plan is enough) and [mise](https://mise.
    pnpm exec wrangler login
    ```
 
-3. Set the owner password. Generate one with `openssl rand -hex 24` (or use a passphrase from your password manager), save it, and paste it when Wrangler asks. If Wrangler offers to create the Worker, say yes.
-
-   ```bash
-   pnpm exec wrangler secret put OWNER_PASSWORD
-   ```
-
-4. Deploy. Wrangler creates the `OAUTH_KV` namespace on the first deploy and prints the Worker's URL, `https://do-drop.<you>.workers.dev`. If your account has no `workers.dev` subdomain yet, it asks you to pick one.
+3. Deploy. Wrangler creates the `OAUTH_KV` namespace on the first deploy and prints the Worker's URL, `https://do-drop.<you>.workers.dev`. If your account has no `workers.dev` subdomain yet, it asks you to pick one.
 
    ```bash
    mise run deploy
    ```
 
-To change the password, run `secret put` again; it applies without a redeploy. Clients that already signed in keep their tokens until they expire.
+4. Set up your sign-in with [Cloudflare Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/), which works with many identity providers. Create a self-hosted Access application with a policy that allows only you, and these two public hostnames:
+
+   - `do-drop.<you>.workers.dev/authorize`
+   - `do-drop.<you>.workers.dev/debug`
+
+Nothing needs to be set in the Worker. Until Access is in front of them, both pages refuse everyone. Two things to know:
+
+- **Everyone the policy allows is the owner:** they can approve clients and read `/debug`.
+- **Protect only those two paths:** MCP clients need `/mcp`, `/token`, `/register` and `/.well-known`, and pages, phones and webhooks need `/drop`. None of them can go through an Access sign-in page.
 
 ## Continuous deployment
 
-Every merge to `main` deploys. The Push to Main workflow runs CI, then a `deploy` job in the `production` environment runs `mise run deploy`. `OWNER_PASSWORD` stays in Cloudflare; a deploy doesn't change it.
+Every merge to `main` deploys. The Push to Main workflow runs CI, then a `deploy` job in the `production` environment runs `mise run deploy`.
 
 To set it up:
 
 1. In the Cloudflare dashboard, go to **My Profile**, then **API Tokens**, then **Create Token**, and use the **Edit Cloudflare Workers** template. Limit it to your account and save the token in your password manager.
 2. Copy your account ID from the Workers & Pages overview page.
 3. In the GitHub repo, go to **Settings**, then **Environments**, and create an environment named `production`. Add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Optionally, add yourself as a required reviewer to approve each deploy, and limit the environment to the `main` branch.
-
-You still set `OWNER_PASSWORD` once, with `wrangler secret put` (step 3 of [Deploy](#deploy)) or in the Cloudflare dashboard under the Worker's **Settings**, **Variables and Secrets**, as a **Secret**. After that, merging is deploying.
 
 ## Connect it to Claude
 
@@ -103,7 +103,7 @@ claude.ai, then Settings, Connectors, **Add custom connector**:
 - **Name:** DO Drop
 - **URL:** `https://do-drop.<you>.workers.dev/mcp`
 
-claude.ai opens DO Drop's sign-in page. Check that the app name and destination look right, enter the owner password, and choose **Allow**.
+claude.ai sends you to Cloudflare Access to sign in, then to DO Drop's approval page. Check that the app name and destination look right, and choose **Allow**.
 
 For Claude Code, add it, then run `/mcp` in a session to sign in the same way:
 
@@ -111,11 +111,9 @@ For Claude Code, add it, then run `/mcp` in a session to sign in the same way:
 claude mcp add --transport http do-drop https://do-drop.<you>.workers.dev/mcp
 ```
 
-After 10 wrong passwords in 15 minutes, sign-in stops accepting attempts until the 15 minutes are up.
-
 ## Debugging
 
-`https://do-drop.<you>.workers.dev/debug` asks for a password in the browser: enter the owner password (any user name). It shows the calls held open right now, the 100 newest tasks, the 100 most recently used keys, and the last 100 events: initializes and discovers (with the client's name), posts (and how many waits they woke), waits starting (with the task's ID if it's a task, and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes, expiry sweeps and failed sign-ins.
+`https://do-drop.<you>.workers.dev/debug` is for you, in a browser. It shows the calls held open right now, the 100 newest tasks, the 100 most recently used keys, and the last 100 events: initializes and discovers (with the client's name), posts (and how many waits they woke), waits starting (with the task's ID if it's a task, and whether the client sent a progress token), waits ending (`message`, `timeout`, `deleted` or `client_gone`, with duration), deletes and expiry sweeps.
 
 [research/long-waits.md](research/long-waits.md) lists what to check there after the first deploy.
 
@@ -124,7 +122,7 @@ After 10 wrong passwords in 15 minutes, sign-in stops accepting attempts until t
 ```bash
 mise run setup   # install tools and packages
 mise run ci      # lint, type-check and run the tests in workerd
-mise run dev     # run locally at https://localhost:8787, owner password: testpassword
+mise run dev     # run locally at https://localhost:8787, signed in as the owner
 ```
 
 The tests run the whole flow in workerd, including OAuth sign-in. The design decisions are in [docs/design.md](docs/design.md).

@@ -6,10 +6,9 @@ import {
   MAX_MESSAGES_PER_KEY,
   MAX_PAYLOAD_BYTES,
   MAX_TASK_SECONDS,
-  SIGN_IN_MAX_FAILURES,
   TASK_KEEP_MS,
 } from "../src/limits";
-import { BASE, REDIRECT, signIn, startSignIn, submit } from "./oauth";
+import { BASE, REDIRECT, signIn, startSignIn, submit, visit } from "./oauth";
 
 const MCP = `${BASE}/mcp`;
 const DROP = `${BASE}/drop`;
@@ -88,50 +87,34 @@ describe("sign-in", () => {
     expect(framing).toMatch(/DENY|frame-ancestors 'none'/);
   });
 
-  it("refuses a wrong password, then accepts the right one on the same page", async () => {
-    const s = await startSignIn();
-    const wrong = await submit(s, "nope");
-    expect(wrong.status).toBe(403);
-    const right = await submit(s, "testpassword");
-    expect(right.status).toBe(302);
-    expect(right.headers.get("Location")).toMatch(new RegExp(`^${REDIRECT}\\?.*code=`));
+  it("sends an approved client back with a code", async () => {
+    const r = await submit(await startSignIn());
+    expect(r.status).toBe(302);
+    expect(r.headers.get("Location")).toMatch(new RegExp(`^${REDIRECT}\\?.*code=`));
   });
 
   it("sends Deny back to the client as access_denied", async () => {
-    const r = await submit(await startSignIn(), "", "deny");
+    const r = await submit(await startSignIn(), "deny");
     expect(r.status).toBe(302);
     expect(new URL(r.headers.get("Location") ?? "").searchParams.get("error")).toBe("access_denied");
   });
 
-  it(`locks after ${SIGN_IN_MAX_FAILURES} wrong passwords, even for the right one`, async () => {
-    // Storage is shared across tests, so start and end with no recorded failures.
-    const stub = env.DROP.get(env.DROP.idFromName("main"));
-    const reset = () =>
-      runInDurableObject(stub, async (_drop, state) => {
-        state.storage.sql.exec("DELETE FROM sign_in_failures");
-      });
-    await reset();
-    try {
-      const s = await startSignIn();
-      for (let i = 0; i < SIGN_IN_MAX_FAILURES; i++) expect((await submit(s, `wrong-${i}`)).status).toBe(403);
-      expect((await submit(s, "testpassword")).status).toBe(429);
-      const basic = await SELF.fetch(`${BASE}/debug`, {
-        headers: { Authorization: `Basic ${btoa("me:testpassword")}` },
-      });
-      expect(basic.status).toBe(429);
-    } finally {
-      await reset();
-    }
+  it("refuses anyone Cloudflare Access hasn't signed in, whatever headers they send", async () => {
+    const s = await startSignIn();
+    const headers = { "Cf-Access-Jwt-Assertion": "x", "Cf-Access-Authenticated-User-Email": "owner@example.com" };
+    expect((await visit(`/authorize?${s.query}`, { headers }, false)).status).toBe(403);
+    expect((await submit(s, "approve", false)).status).toBe(403);
+    expect((await visit("/debug", { headers }, false)).status).toBe(403);
   });
 
-  it("puts /debug behind the owner password", async () => {
-    expect((await SELF.fetch(`${BASE}/debug`)).status).toBe(401);
-    const wrong = await SELF.fetch(`${BASE}/debug`, { headers: { Authorization: `Basic ${btoa("me:nope")}` } });
-    expect(wrong.status).toBe(401);
+  it("doesn't take an Access sign-in instead of a token on /mcp", async () => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect((await visit("/mcp", { method: "POST", headers: H, body })).status).toBe(401);
+  });
+
+  it("shows the owner /debug", async () => {
     await sc("post", { key: "dbg", payload: 1 });
-    const d: any = await (
-      await SELF.fetch(`${BASE}/debug`, { headers: { Authorization: `Basic ${btoa("me:testpassword")}` } })
-    ).json();
+    const d: any = await (await visit("/debug")).json();
     expect(d.keys.some((k: { key: string }) => k.key === "dbg")).toBe(true);
     expect(d.log.some((e: { ev: string }) => e.ev === "post")).toBe(true);
   });
@@ -301,9 +284,7 @@ describe("wait", () => {
     await sleep(300);
     // Nobody is waiting any more, so a post wakes no one and the log records the hang-up.
     expect((await sc("post", { key: "hangup", payload: 1 })).woke).toBe(0);
-    const d: any = await (
-      await SELF.fetch(`${BASE}/debug`, { headers: { Authorization: `Basic ${btoa("me:testpassword")}` } })
-    ).json();
+    const d: any = await (await visit("/debug")).json();
     const end = d.log.find((e: { ev: string; key: string }) => e.ev === "wait_end" && e.key === "hangup");
     expect(end?.outcome).toBe("client_gone");
   });
@@ -333,9 +314,7 @@ describe("wait", () => {
       params: { requestId: 42, reason: "timeout" },
     });
     expect(note.status).toBe(202);
-    const d: any = await (
-      await SELF.fetch(`${BASE}/debug`, { headers: { Authorization: `Basic ${btoa("me:testpassword")}` } })
-    ).json();
+    const d: any = await (await visit("/debug")).json();
     expect(d.log.find((e: { ev: string }) => e.ev === "cancelled")).toMatchObject({ requestId: 42, reason: "timeout" });
   });
 

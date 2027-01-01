@@ -1,7 +1,7 @@
 /**
- * Owner sign-in: the OAuth authorize page (for MCP clients such as claude.ai)
- * and HTTP Basic auth (for /debug in a browser). Both check OWNER_PASSWORD,
- * and both stop accepting attempts after too many recent failures.
+ * Owner sign-in, which Cloudflare Access does before a request gets here: the
+ * OAuth authorize page (for MCP clients such as claude.ai) and the check for
+ * /debug.
  */
 import {
   AuthorizationError,
@@ -9,58 +9,24 @@ import {
   type ConsentDescription,
   type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
-import type { Drop } from "./index";
 
 export interface AuthEnv {
-  DROP: DurableObjectNamespace<Drop>;
-  OWNER_PASSWORD?: string;
   OAUTH_PROVIDER: OAuthHelpers;
 }
 
-/** Shown when sign-in is locked after too many failures. */
-const LOCKED = "Too many failed sign-ins. Try again in 15 minutes.";
-
-/** Check the owner password, counting failures against the lockout. */
-export async function checkPassword(env: AuthEnv, password: string): Promise<"ok" | "wrong" | "locked"> {
-  const drop = env.DROP.get(env.DROP.idFromName("main"));
-  if (!(await drop.signInAllowed())) return "locked";
-  if (env.OWNER_PASSWORD && (await sameSecret(password, env.OWNER_PASSWORD))) return "ok";
-  await drop.signInFailed();
-  return "wrong";
+/**
+ * Only someone Cloudflare Access signed in is the owner. The runtime sets
+ * ctx.access, so a client can't fake it the way it could a header. Returns a
+ * 403 Response, or null for the owner.
+ */
+export function requireOwner(ctx: ExecutionContext): Response | null {
+  return ctx.access ? null : text("Put Cloudflare Access in front of this page to sign in.", 403);
 }
 
-async function sameSecret(a: string, b: string): Promise<boolean> {
-  const enc = new TextEncoder();
-  const [x, y] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(a)),
-    crypto.subtle.digest("SHA-256", enc.encode(b)),
-  ]);
-  return crypto.subtle.timingSafeEqual(x, y);
-}
-
-/** HTTP Basic auth with the owner password (any user name). Returns a 401 or 429 Response, or null if signed in. */
-export async function requireBasicAuth(req: Request, env: AuthEnv): Promise<Response | null> {
-  const header = req.headers.get("Authorization") ?? "";
-  const challenge = new Response("Sign in with the owner password.", {
-    status: 401,
-    headers: { "WWW-Authenticate": 'Basic realm="DO Drop", charset="UTF-8"' },
-  });
-  if (!header.startsWith("Basic ")) return challenge;
-  let password: string;
-  try {
-    const decoded = new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)));
-    password = decoded.slice(decoded.indexOf(":") + 1);
-  } catch {
-    return challenge;
-  }
-  const result = await checkPassword(env, password);
-  if (result === "ok") return null;
-  if (result === "locked") return new Response(LOCKED, { status: 429 });
-  return challenge;
-}
-
-/** GET shows the sign-in and consent page; POST checks the password and completes the authorization. */
-export async function authorize(req: Request, env: AuthEnv): Promise<Response> {
+/** GET shows the consent page; POST completes the authorization. */
+export async function authorize(req: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
+  const refused = requireOwner(ctx);
+  if (refused) return refused;
   const oauth = env.OAUTH_PROVIDER;
   try {
     if (req.method === "GET") {
@@ -77,12 +43,6 @@ export async function authorize(req: Request, env: AuthEnv): Promise<Response> {
     if (form.get("decision") !== "approve") {
       const denied = await oauth.denyConsent(req, handle);
       return new Response(null, { status: 302, headers: denied.headers });
-    }
-    const result = await checkPassword(env, String(form.get("password") ?? ""));
-    if (result !== "ok") {
-      // The handle stays unused, so the browser's back button gets another try.
-      const message = result === "locked" ? LOCKED : "Wrong password. Go back and try again.";
-      return text(message, result === "locked" ? 429 : 403);
     }
     const approved = await oauth.approveConsent(req, handle);
     const { redirectTo } = await oauth.completeAuthorization({
@@ -120,11 +80,10 @@ function page(details: ConsentDescription, handle: string): string {
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in to DO Drop</title>
+<title>Allow access to DO Drop</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; color: #1f2328; background: #fff; }
   @media (prefers-color-scheme: dark) { body { color: #e6edf3; background: #0d1117; } }
-  input[type=password] { width: 100%; padding: .5rem; font: inherit; box-sizing: border-box; }
   button { padding: .5rem 1rem; font: inherit; margin-right: .5rem; }
 </style>
 <h1>Allow ${name} to use DO Drop?</h1>
@@ -132,8 +91,7 @@ function page(details: ConsentDescription, handle: string): string {
 ${loopback}
 <form method="post">
   <input type="hidden" name="handle" value="${escape(handle)}">
-  <p><label>Owner password<br><input type="password" name="password" autocomplete="current-password" autofocus></label></p>
-  <p><button name="decision" value="approve">Allow</button><button name="decision" value="deny" formnovalidate>Deny</button></p>
+  <p><button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button></p>
 </form>
 </html>`;
 }
